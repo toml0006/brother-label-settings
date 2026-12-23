@@ -135,3 +135,8 @@ The same options work from any CUPS client:
 The filter prints through [brother_ql](https://github.com/matmair/brother_ql-inventree)
 itself, so the CUPS queue's device is `/dev/null`. Its log is
 `/tmp/brother-ql-autofit.log`.
+
+It trims the page's white margins, turns the artwork to match the label's long
+side (endless tape is left as sent), and scales it to fill the label. The label
+size is the one the printer reports as loaded; if it does not answer, the size
+the job asks for, else 102x152.
