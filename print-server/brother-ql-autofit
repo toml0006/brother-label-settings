@@ -6,7 +6,7 @@
 # Input: PDF, JPEG, or PNG on stdin or $6
 # Output: nothing (we print directly via brother_ql pyusb)
 
-BROTHER_QL="/opt/brother-ql-venv/bin/brother_ql"
+BROTHER_QL="${BROTHER_QL:-/opt/brother-ql-venv/bin/brother_ql}"
 BROTHER_MODEL="${BROTHER_MODEL:-QL-1100}"
 # where the brother_label_settings package is installed
 SETTINGS_PATH="${SETTINGS_PATH:-/opt/label-printer-web}"
@@ -16,7 +16,7 @@ log() { echo "$(date '+%H:%M:%S') $*" >> "$LOG"; }
 
 # Label width in pixels at 300dpi (endless tape widths)
 declare -A LABEL_WIDTH_PX=(
-    [12]=106 [29]=306 [38]=413 [50]=554 [54]=590 [62]=696 [102]=1164
+    [12]=106 [29]=306 [38]=413 [50]=554 [54]=590 [62]=696 [102]=1164 [103]=1200
 )
 # Die-cut label dimensions: width_px x height_px at 300dpi
 declare -A DIECUT_SIZE=(
@@ -35,6 +35,12 @@ declare -A DIECUT_SIZE=(
     [102x51]="1164x526"
     [102x152]="1164x1660"
     [103x164]="1200x1822"
+)
+
+# The size the printer reports for the loaded roll (mm, length 0 = endless),
+# where it is not simply the label's name. From brother_ql's labels.py.
+declare -A REPORTED_AS=(
+    [38x90]=39x90 [60x87]=60x86 [102x153]=102x152 [104x164]=103x164 [104x0]=103
 )
 
 # Default label (override by setting LABEL env var in CUPS or passing via options)
@@ -68,11 +74,56 @@ if [ "$INPUT_SIZE" -eq 0 ] 2>/dev/null; then
     exit 0
 fi
 
-# Pick label from CUPS options if present, else fall back to default
+# Discover USB printer
+PRINTER_URI=$($BROTHER_QL -b pyusb discover 2>/dev/null | grep -oE 'usb://0x[0-9a-fA-F]+:0x[0-9a-fA-F]+(/.*)?' | head -1)
+if [ -z "$PRINTER_URI" ]; then
+    # Fallback: try linux_kernel backend
+    if [ -e /dev/usb/lp0 ]; then
+        BROTHER_BACKEND="linux_kernel"
+        PRINTER_URI="file:///dev/usb/lp0"
+    else
+        echo "ERROR: No Brother QL printer found via USB" >&2
+        log "No USB printer discovered"
+        exit 1
+    fi
+else
+    BROTHER_BACKEND="pyusb"
+fi
+log "Printer URI: $PRINTER_URI (backend: $BROTHER_BACKEND)"
+
+# Name of the label the printer says is loaded; fails if it does not answer,
+# is empty, or holds a roll this filter has no dimensions for.
+loaded_label() {
+    local out size name try
+    for try in 1 2; do
+        out=$(timeout 5 "$BROTHER_QL" -b "$BROTHER_BACKEND" -p "$PRINTER_URI" -m "$BROTHER_MODEL" status 2>&1)
+        [[ "$out" =~ Media\ size:\ ([0-9]+)\ x\ ([0-9]+)\ mm ]] && break
+        [ "$try" = 1 ] && sleep 1
+    done
+    if [ -z "${BASH_REMATCH[0]:-}" ]; then
+        log "Printer did not report its label: '${out##*$'\n'}'"
+        return 1
+    fi
+    size="${BASH_REMATCH[1]}x${BASH_REMATCH[2]}"
+    name="${REPORTED_AS[$size]:-${size%x0}}"
+    if [[ -z "${DIECUT_SIZE[$name]:-}${LABEL_WIDTH_PX[$name]:-}" ]]; then
+        log "Printer reports an unsupported label: $size mm"
+        return 1
+    fi
+    log "Printer reports $size mm loaded: $name"
+    echo "$name"
+}
+
+# The loaded label decides: the printer rejects a job made for another size.
+# Only if it cannot be read, take the label from the CUPS options, else default.
 # Accepts forms like: PageSize=102x152, media=62, label=29x90
 LABEL="$DEFAULT_LABEL"
 if [[ "$OPTIONS" =~ (PageSize|media|label)=([0-9]+x?[0-9]*) ]]; then
     LABEL="${BASH_REMATCH[2]}"
+fi
+if LOADED=$(loaded_label); then
+    [ "$LOADED" = "$LABEL" ] || log "Using loaded label $LOADED instead of $LABEL"
+    LABEL="$LOADED"
 fi
 
 # Determine mode + dimensions from the label name
@@ -96,6 +147,20 @@ fi
 LABEL_ARG="$LABEL"
 log "Label: $LABEL mode=$MODE size=${WIDTH}x${HEIGHT:-auto}"
 
+# Turn the artwork to the label's own orientation. This must happen after the
+# trim (a portrait page can carry a label lying sideways) and before the resize
+# (brother_ql rotates too, but only an image that is not yet label-sized).
+# "90>" rotates only if wider than tall, "90<" only if taller than wide.
+# Endless tape has no orientation to match, so it is left as sent.
+ROTATE=()
+if [ "$MODE" = "die-cut" ]; then
+    if [ "$HEIGHT" -gt "$WIDTH" ]; then
+        ROTATE=(-rotate "90>")
+    elif [ "$WIDTH" -gt "$HEIGHT" ]; then
+        ROTATE=(-rotate "90<")
+    fi
+fi
+
 # Convert to label-sized PNG
 OUTPUT="$TMPDIR/label.png"
 
@@ -109,6 +174,7 @@ CONVERT_CMD=(
     -fuzz 5%
     -trim
     +repage
+    "${ROTATE[@]}"
     -resize "${WIDTH}x${HEIGHT}"
     -colorspace Gray
     -depth 8
@@ -130,23 +196,6 @@ if [ $CONVERT_RC -ne 0 ]; then
     echo "ERROR: ImageMagick conversion failed: $CONVERT_OUT" >&2
     exit 1
 fi
-
-# Discover USB printer
-PRINTER_URI=$($BROTHER_QL -b pyusb discover 2>/dev/null | grep -oE 'usb://0x[0-9a-fA-F]+:0x[0-9a-fA-F]+(/.*)?' | head -1)
-if [ -z "$PRINTER_URI" ]; then
-    # Fallback: try linux_kernel backend
-    if [ -e /dev/usb/lp0 ]; then
-        BROTHER_BACKEND="linux_kernel"
-        PRINTER_URI="file:///dev/usb/lp0"
-    else
-        echo "ERROR: No Brother QL printer found via USB" >&2
-        log "No USB printer discovered"
-        exit 1
-    fi
-else
-    BROTHER_BACKEND="pyusb"
-fi
-log "Printer URI: $PRINTER_URI (backend: $BROTHER_BACKEND)"
 
 # Apply any printer settings the job carries (QLAutoPowerOff=Never, ... from
 # the print dialog). A job without them does not touch the printer here, and a
